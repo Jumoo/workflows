@@ -199,11 +199,13 @@ jobs:
             echo "::group::npm run build - $c"; (cd "$c" && npm run build); echo "::endgroup::"
           done <<< "$CLIENTS"
 
+      # Configuration is passed so a solution restores the projects it builds in Release;
+      # a solution can leave a project (tests, say) out of its Debug build.
       - name: restore
         run: |
           set -e
           while read -r p; do [ -z "$p" ] && continue
-            dotnet restore "$p" $LOCKED
+            dotnet restore "$p" $LOCKED -p:Configuration=${{ env.config }}
           done <<< "$PROJECTS"
 
       - name: build
@@ -264,7 +266,7 @@ jobs:
           while read -r p; do [ -z "$p" ] && continue; i=$((i+1))
             # a project the PR adds has no base copy; it then counts as empty
             [ -e "$p" ] || continue
-            dotnet restore "$p" $LOCKED
+            dotnet restore "$p" $LOCKED -p:Configuration=${{ env.config }}
             dotnet list "$p" package --vulnerable --include-transitive \
               --format json --no-restore > "$out/nuget-$i.json"
           done <<< "$PROJECTS"
