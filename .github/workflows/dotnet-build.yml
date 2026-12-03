@@ -72,6 +72,16 @@ on:
         required: false
         type: boolean
         default: true
+      build_action:
+        description: >-
+          Build with the repo's own ./.github/actions/build-and-test composite action (the one
+          its prerelease.yml and release.yml use) instead of the steps here; this workflow then
+          only adds the vulnerability scan. projects still names what to scan, client_folder(s)
+          what to npm audit. collect-coverage is passed as "true", and check-format as
+          client_format.
+        required: false
+        type: boolean
+        default: false
       runs_on:
         description: Runner for the build job. windows-latest bills at twice ubuntu-latest; use it only when the build needs Windows.
         required: false
@@ -151,13 +161,14 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
-        if: env.HAS_CLIENT == 'true' || inputs.setup_node
+        if: (env.HAS_CLIENT == 'true' || inputs.setup_node) && !inputs.build_action
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: "**/package-lock.json"
 
       - uses: actions/setup-dotnet@v6
+        if: ${{ !inputs.build_action }}
         with:
           global-json-file: global.json
           # the cache keys on lock files, and setup-dotnet fails when there are none
@@ -173,8 +184,23 @@ jobs:
             exit 1
           fi
 
+      # The repo's own build (build_action). Two copies, because a composite action warns on
+      # an input it doesn't declare, and not every repo's action has check-format.
+      - name: build and test (repo action)
+        if: inputs.build_action && !inputs.client_format
+        uses: ./.github/actions/build-and-test
+        with:
+          collect-coverage: "true"
+
+      - name: build and test (repo action, with format checks)
+        if: inputs.build_action && inputs.client_format
+        uses: ./.github/actions/build-and-test
+        with:
+          check-format: "true"
+          collect-coverage: "true"
+
       - name: install client dependencies
-        if: env.HAS_CLIENT == 'true'
+        if: ${{ !inputs.build_action && env.HAS_CLIENT == 'true' }}
         run: |
           set -e
           while read -r c; do [ -z "$c" ] && continue
@@ -182,7 +208,7 @@ jobs:
           done <<< "$CLIENTS"
 
       - name: check client formatting
-        if: env.HAS_CLIENT == 'true' && inputs.client_format
+        if: env.HAS_CLIENT == 'true' && inputs.client_format && !inputs.build_action
         run: |
           set -e
           while read -r c; do [ -z "$c" ] && continue
@@ -192,7 +218,7 @@ jobs:
       # runs tsc then vite - this is what produces wwwroot, which is gitignored, so it
       # has to happen before the dotnet build picks up static assets.
       - name: build client
-        if: env.HAS_CLIENT == 'true'
+        if: ${{ !inputs.build_action && env.HAS_CLIENT == 'true' }}
         run: |
           set -e
           while read -r c; do [ -z "$c" ] && continue
@@ -202,6 +228,7 @@ jobs:
       # Configuration is passed so a solution restores the projects it builds in Release;
       # a solution can leave a project (tests, say) out of its Debug build.
       - name: restore
+        if: ${{ !inputs.build_action }}
         run: |
           set -e
           while read -r p; do [ -z "$p" ] && continue
@@ -209,6 +236,7 @@ jobs:
           done <<< "$PROJECTS"
 
       - name: build
+        if: ${{ !inputs.build_action }}
         run: |
           set -e
           while read -r p; do [ -z "$p" ] && continue
@@ -218,7 +246,7 @@ jobs:
       # Restored separately, not --locked-mode: folding it into the package project's
       # locked restore would transitively pin the package's own fast-moving version.
       - name: restore tests
-        if: env.HAS_TESTS == 'true'
+        if: ${{ !inputs.build_action && env.HAS_TESTS == 'true' }}
         run: |
           set -e
           while read -r t; do [ -z "$t" ] && continue
@@ -226,7 +254,7 @@ jobs:
           done <<< "$TESTS"
 
       - name: test
-        if: env.HAS_TESTS == 'true'
+        if: ${{ !inputs.build_action && env.HAS_TESTS == 'true' }}
         run: |
           set -e
           while read -r t; do [ -z "$t" ] && continue

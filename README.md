@@ -61,6 +61,7 @@ All optional; leave them out and the build is as above.
 | `locked_mode: false` | Repos without `packages.lock.json` files. |
 | `runs_on: windows-latest` | Only if the build needs Windows: it bills at twice the Linux rate. |
 | `setup_node: true` | A csproj that builds its own client during `dotnet build`. |
+| `build_action: true` | The repo has its own `./.github/actions/build-and-test` composite action, shared with its `prerelease.yml` and `release.yml`. That action does the build (with `collect-coverage`, and `check-format` when `client_format` is set); this workflow adds the vulnerability scan. `projects` still names what to scan, `client_folder(s)` what to `npm audit`. Used by uSync.Complete and Jumoo.Processing. |
 
 ```yaml
     with:
