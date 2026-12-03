@@ -1,0 +1,215 @@
+name: Build (shared)
+
+# Reusable build for Jumoo package repos: one copy here instead of one per repo branch.
+# Each repo keeps a short caller (see README.md) that owns the triggers and says which
+# project to build; everything about HOW it builds lives here.
+#
+# Called from these events (the caller's own, passed through in the github context):
+#
+# - pull_request: builds every PR that isn't a draft. Drafts are skipped so work still
+#   landing on a PR costs no Actions minutes; marking it ready for review builds it.
+#   Dependabot PRs are never drafts, so they build straight away.
+# - schedule: dispatches a build on each {version}/main with a commit in the last day,
+#   so each branch builds with its own caller file.
+# - workflow_dispatch: builds the branch it was run on.
+#
+# Every build also scans NuGet and npm dependencies for vulnerabilities (EU CRA,
+# Jumoo/jumoo-context#202). A PR fails only if it ADDS a high or critical advisory the
+# base branch doesn't have; other runs list them all as warnings.
+
+on:
+  workflow_call:
+    inputs:
+      package_project:
+        description: The package project's .csproj - the whole of what ships, not the solution or a test site.
+        required: true
+        type: string
+      client_folder:
+        description: The backoffice client folder holding package.json. Empty if the package has no client.
+        required: false
+        type: string
+        default: ""
+      client_format:
+        description: Run the client's "format" script as a check.
+        required: false
+        type: boolean
+        default: false
+      test_project:
+        description: A dedicated test project to restore (not locked) and run. Empty for none.
+        required: false
+        type: string
+        default: ""
+      workflow_file:
+        description: The CALLER's workflow file name, which the nightly job dispatches on each branch.
+        required: false
+        type: string
+        default: dotnet-build.yml
+
+permissions:
+  contents: read
+
+env:
+  config: Release
+
+jobs:
+  # Schedules only run on the default branch, so this job dispatches the build on each
+  # release branch that changed, rather than building it here. Needs the caller to grant
+  # actions: write.
+  nightly:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      WORKFLOW_FILE: ${{ inputs.workflow_file }}
+    steps:
+      - name: dispatch a build for each branch changed in the last day
+        run: |
+          since=$(date -u -d '25 hours ago' +%s)
+          gh api "repos/$GITHUB_REPOSITORY/branches" --paginate -q '.[].name' \
+            | grep -E '^(v[0-9]+/)?main$' \
+            | while read -r branch; do
+                committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" -q .commit.committer.date)
+                if [ "$(date -u -d "$committed" +%s)" -ge "$since" ]; then
+                  echo "$branch changed $committed - building"
+                  # an old branch (v13/main) may not have this workflow; don't let it stop the rest
+                  gh workflow run "$WORKFLOW_FILE" --repo "$GITHUB_REPOSITORY" --ref "$branch" \
+                    || echo "::warning::couldn't dispatch a build on $branch"
+                else
+                  echo "$branch unchanged since $committed - skipping"
+                fi
+              done
+
+  build-project:
+    # Skipped on a draft: no runner starts, and GitHub won't merge a draft, so the skip
+    # can't let unbuilt work through.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PACKAGE_PROJECT: ${{ inputs.package_project }}
+      CLIENT_FOLDER: ${{ inputs.client_folder }}
+      TEST_PROJECT: ${{ inputs.test_project }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        if: inputs.client_folder != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: install client dependencies
+        if: inputs.client_folder != ''
+        run: npm ci
+        working-directory: ${{ inputs.client_folder }}
+
+      - name: check client formatting
+        if: inputs.client_folder != '' && inputs.client_format
+        run: npm run format
+        working-directory: ${{ inputs.client_folder }}
+
+      # runs tsc then vite - this is what produces wwwroot, which is gitignored, so it
+      # has to happen before the dotnet build picks up static assets.
+      - name: build client
+        if: inputs.client_folder != ''
+        run: npm run build
+        working-directory: ${{ inputs.client_folder }}
+
+      - name: restore
+        run: dotnet restore "$PACKAGE_PROJECT" --locked-mode
+
+      - name: build
+        run: >
+          dotnet build "$PACKAGE_PROJECT"
+          -c ${{ env.config }} --no-restore
+          -p:ContinuousIntegrationBuild=true
+
+      # Restored separately, not --locked-mode: folding it into the package project's
+      # locked restore would transitively pin the package's own fast-moving version.
+      - name: restore tests
+        if: inputs.test_project != ''
+        run: dotnet restore "$TEST_PROJECT"
+
+      - name: test
+        if: inputs.test_project != ''
+        run: dotnet test "$TEST_PROJECT" -c ${{ env.config }} --no-restore
+
+      # --- dependency vulnerability scan (EU CRA, jumoo-context#202) --------------------
+      # NuGet reads obj/project.assets.json, so it needs the restore above (--no-restore
+      # with no assets file fails). It also exits 0 whatever it finds, hence the check
+      # step at the end. npm audit reads package-lock.json only, no npm ci needed.
+      - name: list vulnerable packages
+        run: |
+          mkdir -p "$RUNNER_TEMP/vuln/head"
+          dotnet list "$PACKAGE_PROJECT" package --vulnerable --include-transitive \
+            --format json --no-restore > "$RUNNER_TEMP/vuln/head/nuget.json"
+          if [ -n "$CLIENT_FOLDER" ]; then
+            (cd "$CLIENT_FOLDER" && npm audit --package-lock-only --json \
+              > "$RUNNER_TEMP/vuln/head/npm.json" || true)
+          fi
+
+      # The base branch's own list, so a PR is only failed for what it adds.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+
+      - name: list vulnerable packages on the base branch
+        if: github.event_name == 'pull_request'
+        working-directory: .base
+        run: |
+          mkdir -p "$RUNNER_TEMP/vuln/base"
+          dotnet restore "$PACKAGE_PROJECT" --locked-mode
+          dotnet list "$PACKAGE_PROJECT" package --vulnerable --include-transitive \
+            --format json --no-restore > "$RUNNER_TEMP/vuln/base/nuget.json"
+          if [ -n "$CLIENT_FOLDER" ]; then
+            (cd "$CLIENT_FOLDER" && npm audit --package-lock-only --json \
+              > "$RUNNER_TEMP/vuln/base/npm.json" || true)
+          fi
+
+      # Fails on a high or critical advisory the base branch doesn't have. Off a PR there
+      # is no base, so every one is listed and the step warns instead of failing.
+      - name: check for new high or critical vulnerabilities
+        continue-on-error: ${{ github.event_name != 'pull_request' }}
+        shell: python
+        run: |
+          import json, os, pathlib, sys
+          BAD = {"high", "critical"}
+          def found(folder):
+              out = set()
+              for f in pathlib.Path(folder).glob("*.json"):
+                  d = json.loads(f.read_text() or "{}")
+                  for p in d.get("projects", []):  # dotnet list package
+                      for fw in p.get("frameworks", []):
+                          for pkg in fw.get("topLevelPackages", []) + fw.get("transitivePackages", []):
+                              for v in pkg.get("vulnerabilities", []):
+                                  if v["severity"].lower() in BAD:
+                                      out.add(("nuget", pkg["id"], v["severity"], v["advisoryurl"]))
+                  for name, v in d.get("vulnerabilities", {}).items():  # npm audit
+                      for via in v.get("via", []):
+                          if isinstance(via, dict) and via.get("severity", "").lower() in BAD:
+                              out.add(("npm", name, via["severity"], via["url"]))
+              return out
+          tmp = os.environ["RUNNER_TEMP"]
+          head, base = found(f"{tmp}/vuln/head"), found(f"{tmp}/vuln/base")
+          new = sorted(head - base)
+          for eco, pkg, sev, url in sorted(head):
+              print(f"{'NEW ' if (eco, pkg, sev, url) in new else 'base'} {sev:8} {eco:5} {pkg} {url}")
+          for eco, pkg, sev, url in new:
+              print(f"::error title={sev} vulnerability added::{eco} {pkg} {url}")
+          print(f"{len(head)} high/critical in this branch, {len(new)} added by this PR")
+          sys.exit(1 if new else 0)
