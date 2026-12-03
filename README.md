@@ -12,6 +12,7 @@ is secret: secrets come from the calling repo.
 | File | Does |
 | --- | --- |
 | `dotnet-build.yml` | Builds and tests the package project on non-draft PRs, nightly on each changed `{version}/main`, and on demand. Scans NuGet and npm dependencies: a PR fails if it adds a high or critical advisory. |
+| `prerelease.yml` | On demand: builds the branch as `{next patch}-prerelease.{run}`, packs it and pushes it to nightly.jumoo.uk, plus any npm packages to npmjs.org under `next-{major}`. `publish: false` is a dry run. |
 
 ## Calling it
 
@@ -75,6 +76,54 @@ All optional; leave them out and the build is as above.
 Keep the caller's triggers as above even if they look broader than needed. Triggers
 can't move into the shared workflow, so the decisions (skip drafts, which job runs on
 which event) are made here, and the caller rarely has to change.
+
+## Prerelease
+
+`.github/workflows/prerelease.yml` in the package repo:
+
+```yaml
+name: Prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Push to the nightly feed (off = build and pack only)
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  # id-token: write # only with npm_folders (npm trusted publishing)
+
+jobs:
+  prerelease:
+    uses: Jumoo/workflows/.github/workflows/prerelease.yml@v1
+    secrets: inherit # NIGHTLY_FEED_PAT and the R2_* feed secrets
+    with:
+      publish: ${{ inputs.publish }}
+      package_project: ./src/Jumoo.Foo/Jumoo.Foo.csproj
+      client_folder: ./src/Jumoo.Foo/Client
+```
+
+The version is the next patch after the newest release tag on the branch (`v1.2.3`,
+`1.2.3` or `release/1.2.3`), then `-prerelease.{run number}`. The build inputs
+(`projects`, `client_folders`, `test_projects`, `locked_mode`, `setup_node`,
+`build_action`, `post_build`, `runs_on`) work as in `dotnet-build.yml`. Also:
+
+| Input | Use |
+| --- | --- |
+| `pack_projects` | What to pack, one per line, when it isn't just `package_project`. With neither set, `projects` is packed (a CI solution). |
+| `expected_packages` | Fail unless the pack makes exactly this many `.nupkg` files. |
+| `post_pack` | A bash check after the pack; `$OUT_FOLDER` holds the packages, `$VERSION` is the version. |
+| `first_version` | The version to use when the branch has no release tag yet. |
+| `version_prefix_project` | Take the version from this project's `VersionPrefix` instead of the tags (uSync.Complete). |
+| `npm_folders` | npm packages to publish under `next-{major}`. The caller grants `id-token: write`; npm's trusted publisher names the caller's `prerelease.yml`. |
+| `npm_build_script` | An npm script run in each of those folders before publishing, such as `client:build`. |
 
 ## Versions
 
