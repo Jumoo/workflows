@@ -12,6 +12,7 @@ is secret: secrets come from the calling repo.
 | File | Does |
 | --- | --- |
 | `dotnet-build.yml` | Builds and tests the package project on non-draft PRs, nightly on each changed `{version}/main`, and on demand. Scans NuGet and npm dependencies: a PR fails if it adds a high or critical advisory. |
+| `release.yml` | On a version tag: builds, packs, writes CycloneDX SBOMs, publishes npm packages and attaches the SBOMs to the GitHub release. Run by hand, a rehearsal that publishes nothing. The NuGet push is the caller's own job, with the `nuget-push` action. |
 | `prerelease.yml` | On demand: builds the branch as `{next patch}-prerelease.{run}`, packs it and pushes it to nightly.jumoo.uk, plus any npm packages to npmjs.org under `next-{major}`. `publish: false` is a dry run. |
 
 ## Calling it
@@ -124,6 +125,70 @@ The version is the next patch after the newest release tag on the branch (`v1.2.
 | `version_prefix_project` | Take the version from this project's `VersionPrefix` instead of the tags (uSync.Complete). |
 | `npm_folders` | npm packages to publish under `next-{major}`. The caller grants `id-token: write`; npm's trusted publisher names the caller's `prerelease.yml`. |
 | `npm_build_script` | An npm script run in each of those folders before publishing, such as `client:build`. |
+
+## Release
+
+`.github/workflows/release.yml` in the package repo:
+
+```yaml
+name: Release to NuGet
+
+on:
+  push:
+    tags:
+      - "v*" # uSync.Complete and Jumoo.Processing use "release/v*"
+  workflow_dispatch: # a rehearsal: builds exactly as a release does, publishes nothing
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: Jumoo/workflows/.github/workflows/release.yml@v1
+    permissions:
+      contents: write # attach the SBOMs to the GitHub release
+      id-token: write # npm trusted publishing
+    with:
+      package_project: ./src/Jumoo.Foo/Jumoo.Foo.csproj
+      client_folder: ./src/Jumoo.Foo/Client
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    environment: nuget
+    permissions:
+      id-token: write
+    steps:
+      - uses: Jumoo/workflows/.github/actions/nuget-push@v1
+        with:
+          artifact: ${{ needs.build.outputs.artifact }}
+          user: ${{ vars.NUGET_USER || 'Jumoo' }}
+```
+
+**Why the publish job stays in the repo:** NuGet trusted publishing checks the workflow
+named in the token's `job_workflow_ref`. For a job inside a reusable workflow from another
+repo that is the reusable workflow, so nuget.org rejects it
+([NuGet/NuGetGallery#11000](https://github.com/NuGet/NuGetGallery/issues/11000)). A
+composite action runs inside the repo's own job, so the token names the repo's `release.yml`
+and the `nuget` environment, which is what the policy on nuget.org expects.
+
+The build inputs are the same as `prerelease.yml`'s. Also:
+
+| Input | Use |
+| --- | --- |
+| `version_prefix_project` | The tag must match this project's `VersionPrefix` (uSync.Complete). |
+| `release_tag` | On a dispatch, release this existing tag instead of rehearsing. |
+| `attach_packages` | Attach the `.nupkg` files to the GitHub release too. |
+| `draft_release` | If this workflow has to create the GitHub release, make it a draft. |
+
+A tag releases only from `main`, `v{N}/main`, or, for a prerelease tag such as
+`v17.8.0-rc1`, its own `v17/17.8.0` branch. npm packages go on `latest`, or
+`latest-{major}` if a higher version is already there, or `next-{major}` for a prerelease tag.
 
 ## Versions
 
