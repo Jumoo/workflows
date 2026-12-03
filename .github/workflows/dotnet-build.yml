@@ -182,9 +182,8 @@ jobs:
           fi
 
       # Fails on a high or critical advisory the base branch doesn't have. Off a PR there
-      # is no base, so every one is listed and the step warns instead of failing.
+      # is no base, so every one is listed as a warning and the step passes.
       - name: check for new high or critical vulnerabilities
-        continue-on-error: ${{ github.event_name != 'pull_request' }}
         shell: python
         run: |
           import json, os, pathlib, sys
@@ -217,4 +216,5 @@ jobs:
               for eco, pkg, sev, url in new:
                   print(f"::warning title={sev} vulnerability::{eco} {pkg} {url}")
               print(f"{len(head)} high/critical in this branch")
+              sys.exit(0)
           sys.exit(1 if new else 0)
