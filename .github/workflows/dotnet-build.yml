@@ -209,7 +209,12 @@ jobs:
           new = sorted(head - base)
           for eco, pkg, sev, url in sorted(head):
               print(f"{'NEW ' if (eco, pkg, sev, url) in new else 'base'} {sev:8} {eco:5} {pkg} {url}")
-          for eco, pkg, sev, url in new:
-              print(f"::error title={sev} vulnerability added::{eco} {pkg} {url}")
-          print(f"{len(head)} high/critical in this branch, {len(new)} added by this PR")
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request":
+              for eco, pkg, sev, url in new:
+                  print(f"::error title={sev} vulnerability added::{eco} {pkg} {url}")
+              print(f"{len(head)} high/critical in this branch, {len(new)} added by this PR")
+          else:
+              for eco, pkg, sev, url in new:
+                  print(f"::warning title={sev} vulnerability::{eco} {pkg} {url}")
+              print(f"{len(head)} high/critical in this branch")
           sys.exit(1 if new else 0)
