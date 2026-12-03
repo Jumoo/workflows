@@ -82,6 +82,13 @@ on:
         required: false
         type: boolean
         default: false
+      post_build:
+        description: >-
+          A bash command run after the build and tests, from the repo root, for a repo-specific
+          check (e.g. running a generator the build produced). Empty for none.
+        required: false
+        type: string
+        default: ""
       runs_on:
         description: Runner for the build job. windows-latest bills at twice ubuntu-latest; use it only when the build needs Windows.
         required: false
@@ -260,6 +267,12 @@ jobs:
           while read -r t; do [ -z "$t" ] && continue
             dotnet test "$t" -c ${{ env.config }} --no-restore
           done <<< "$TESTS"
+
+      - name: post-build check
+        if: inputs.post_build != ''
+        env:
+          POST_BUILD: ${{ inputs.post_build }}
+        run: bash -c "$POST_BUILD"
 
       # --- dependency vulnerability scan (EU CRA, jumoo-context#202) --------------------
       # NuGet reads obj/project.assets.json, so it needs the restore above (--no-restore
