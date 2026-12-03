@@ -1,0 +1,368 @@
+name: Prerelease (shared)
+
+# Reusable prerelease for Jumoo package repos: builds the branch it is run on, stamps it
+# {next patch}-prerelease.{run number}, packs it and pushes the packages to the nightly feed
+# (nightly.jumoo.uk), and any npm packages to npmjs.org under next-{major}.
+#
+# Each repo keeps a short prerelease.yml caller (see README.md) that owns the trigger
+# (workflow_dispatch) and names what to build and pack. The real release is release.yml,
+# from a version tag.
+#
+# Permissions: this workflow declares none, so its job gets exactly what the caller grants.
+# A caller that publishes npm packages grants id-token: write (npm trusted publishing); npm
+# matches the CALLER's file name, so the trusted publisher on npmjs.org stays "prerelease.yml".
+#
+# COMPATIBILITY: callers pin @v1, which we move forward. Inputs may be added, never
+# removed or renamed, and a new input's default must leave existing callers building
+# exactly as before. Anything else is v2.
+
+on:
+  workflow_call:
+    inputs:
+      package_project:
+        description: The package project's .csproj. Packed unless pack_projects is set.
+        required: false
+        type: string
+        default: ""
+      projects:
+        description: >-
+          More projects or solutions to restore and build, one per line, after package_project.
+          Packed too when neither package_project nor pack_projects is set (a CI solution).
+        required: false
+        type: string
+        default: ""
+      pack_projects:
+        description: The projects (or a solution) to pack, one per line, when that isn't simply package_project.
+        required: false
+        type: string
+        default: ""
+      expected_packages:
+        description: Fail unless the pack produces exactly this many .nupkg files. 0 skips the check.
+        required: false
+        type: number
+        default: 0
+      client_folder:
+        description: The backoffice client folder holding package.json, installed and built before the dotnet build.
+        required: false
+        type: string
+        default: ""
+      client_folders:
+        description: More client folders, one per line.
+        required: false
+        type: string
+        default: ""
+      setup_node:
+        description: Install Node even with no client folder set, for repos whose csproj builds its own client.
+        required: false
+        type: boolean
+        default: false
+      test_project:
+        description: A test project to restore (not locked) and run before packing. Empty for none.
+        required: false
+        type: string
+        default: ""
+      test_projects:
+        description: More test projects, one per line.
+        required: false
+        type: string
+        default: ""
+      locked_mode:
+        description: Restore with --locked-mode. Turn off for repos without packages.lock.json files.
+        required: false
+        type: boolean
+        default: true
+      build_action:
+        description: >-
+          Build with the repo's own ./.github/actions/build-and-test composite action (given
+          configuration and version) instead of the restore/build steps here.
+        required: false
+        type: boolean
+        default: false
+      post_build:
+        description: A bash command run after the build and tests, from the repo root. Empty for none.
+        required: false
+        type: string
+        default: ""
+      post_pack:
+        description: >-
+          A bash command run after the pack, from the repo root, to check the packages
+          ($OUT_FOLDER holds them, $VERSION is the version). Empty for none.
+        required: false
+        type: string
+        default: ""
+      first_version:
+        description: The version to use when the branch has no release tag yet (e.g. 17.0.0). Empty fails instead.
+        required: false
+        type: string
+        default: ""
+      version_prefix_project:
+        description: >-
+          Take the version from this project's VersionPrefix (Directory.Build.props) instead
+          of the next patch after the last release tag.
+        required: false
+        type: string
+        default: ""
+      npm_folders:
+        description: Folders holding an npm package to publish under next-{major}, one per line. The caller must grant id-token write.
+        required: false
+        type: string
+        default: ""
+      npm_build_script:
+        description: An npm script run in each npm folder before publishing (e.g. client:build). Empty for none.
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: Push to the nightly feed and npmjs.org. false builds and packs only (a dry run).
+        required: false
+        type: boolean
+        default: true
+      runs_on:
+        description: Runner for the job. windows-latest bills at twice ubuntu-latest.
+        required: false
+        type: string
+        default: ubuntu-latest
+    outputs:
+      version:
+        description: The prerelease version that was built.
+        value: ${{ jobs.prerelease.outputs.version }}
+
+env:
+  config: Release
+  out_folder: ./build-out/
+
+jobs:
+  prerelease:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      PROJECTS: |
+        ${{ inputs.package_project }}
+        ${{ inputs.projects }}
+      PACK: ${{ inputs.pack_projects || inputs.package_project || inputs.projects }}
+      CLIENTS: |
+        ${{ inputs.client_folder }}
+        ${{ inputs.client_folders }}
+      TESTS: |
+        ${{ inputs.test_project }}
+        ${{ inputs.test_projects }}
+      NPM_FOLDERS: ${{ inputs.npm_folders }}
+      LOCKED: ${{ inputs.locked_mode && '--locked-mode' || '' }}
+      HAS_CLIENT: ${{ inputs.client_folder != '' || inputs.client_folders != '' }}
+      HAS_TESTS: ${{ inputs.test_project != '' || inputs.test_projects != '' }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # full history: the version step walks the tags reachable from this branch
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        if: env.HAS_CLIENT == 'true' || inputs.setup_node || inputs.npm_folders != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+
+      # a repo without global.json (uSync.Complete) sets dotnet up in its own build action;
+      # the runner's preinstalled SDK is enough for the version step before that
+      - uses: actions/setup-dotnet@v6
+        if: hashFiles('global.json') != ''
+        with:
+          global-json-file: global.json
+          # the cache keys on lock files, and setup-dotnet fails when there are none
+          cache: ${{ hashFiles('**/packages.lock.json') != '' }}
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: check inputs
+        run: |
+          if [ -z "$(printf '%s' "$PACK" | tr -d '[:space:]')" ]; then
+            echo "::error::set package_project, projects or pack_projects in the calling workflow"
+            exit 1
+          fi
+
+      # {next patch after the last release tag on this branch}-prerelease.{run number}.
+      # Tags may be v1.2.3, 1.2.3 or release/1.2.3. --merged HEAD keeps to tags on this
+      # branch, so a v18 tag never sets a v17 nightly's version.
+      - name: compute prerelease version
+        id: version
+        env:
+          FIRST_VERSION: ${{ inputs.first_version }}
+          PREFIX_PROJECT: ${{ inputs.version_prefix_project }}
+        run: |
+          if [ -n "$PREFIX_PROJECT" ]; then
+            base=$(dotnet msbuild "$PREFIX_PROJECT" -getProperty:VersionPrefix -nologo 2>/dev/null | tr -d '[:space:]')
+            if ! echo "$base" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::VersionPrefix of $PREFIX_PROJECT is '$base', expected {major}.{minor}.{patch}"
+              exit 1
+            fi
+            echo "VersionPrefix: $base"
+          else
+            latest=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+            if [ -n "$latest" ]; then
+              IFS='.' read -r major minor patch <<< "$latest"
+              base="${major}.${minor}.$((patch + 1))"
+              echo "Last release: $latest -> next: $base"
+            elif [ -n "$FIRST_VERSION" ]; then
+              base="$FIRST_VERSION"
+              echo "No release tag on this branch yet -> first release: $base"
+            else
+              echo "::error::No release tag on this branch; set first_version in the calling workflow"
+              exit 1
+            fi
+          fi
+          version="${base}-prerelease.${GITHUB_RUN_NUMBER}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "### Prerelease \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # stamped before the build, so a client that reads its own package.json gets it too
+      - name: stamp npm package versions
+        if: inputs.npm_folders != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r f; do [ -z "$f" ] && continue
+            (cd "$f" && npm version "$VERSION" --no-git-tag-version --allow-same-version)
+          done <<< "$NPM_FOLDERS"
+
+      - name: build and test (repo action)
+        if: inputs.build_action
+        uses: ./.github/actions/build-and-test
+        with:
+          configuration: ${{ env.config }}
+          version: ${{ steps.version.outputs.version }}
+
+      # wwwroot is gitignored, so the client has to be built before the dotnet build, or
+      # the package ships with no backoffice assets.
+      - name: build client
+        if: ${{ !inputs.build_action && env.HAS_CLIENT == 'true' }}
+        run: |
+          set -e
+          while read -r c; do [ -z "$c" ] && continue
+            echo "::group::client - $c"; (cd "$c" && npm ci && npm run build); echo "::endgroup::"
+          done <<< "$CLIENTS"
+
+      - name: restore
+        if: ${{ !inputs.build_action }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet restore "$p" $LOCKED -p:Configuration=${{ env.config }}
+          done <<< "$PROJECTS"
+
+      # The version goes on the build, so the assemblies carry it. InformationalVersion too,
+      # so an environment variable of that name can't override it.
+      - name: build
+        if: ${{ !inputs.build_action }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet build "$p" -c ${{ env.config }} --no-restore -p:ContinuousIntegrationBuild=true \
+              -p:Version="$VERSION" -p:InformationalVersion="$VERSION"
+          done <<< "$PROJECTS"
+
+      - name: test
+        if: ${{ !inputs.build_action && env.HAS_TESTS == 'true' }}
+        run: |
+          set -e
+          while read -r t; do [ -z "$t" ] && continue
+            dotnet restore "$t"
+            dotnet test "$t" -c ${{ env.config }} --no-restore
+          done <<< "$TESTS"
+
+      - name: post-build check
+        if: inputs.post_build != ''
+        env:
+          POST_BUILD: ${{ inputs.post_build }}
+        run: bash -c "$POST_BUILD"
+
+      # Not --no-build: a pack project only built as a reference is rebuilt with the same
+      # version, which is quick and never packs a stale build.
+      - name: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet pack "$p" -c ${{ env.config }} --no-restore --output ${{ env.out_folder }} \
+              -p:Version="$VERSION" -p:InformationalVersion="$VERSION" -p:ContinuousIntegrationBuild=true
+          done <<< "$PACK"
+          ls -1 ${{ env.out_folder }}*.nupkg
+
+      - name: check the package count
+        if: inputs.expected_packages > 0
+        env:
+          EXPECTED: ${{ inputs.expected_packages }}
+        run: |
+          count=$(ls -1 ${{ env.out_folder }}*.nupkg 2>/dev/null | wc -l)
+          if [ "$count" -ne "$EXPECTED" ]; then
+            echo "::error::expected $EXPECTED .nupkg, found $count - a project was added to or dropped from the pack"
+            exit 1
+          fi
+
+      - name: post-pack check
+        if: inputs.post_pack != ''
+        env:
+          POST_PACK: ${{ inputs.post_pack }}
+          OUT_FOLDER: ${{ env.out_folder }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash -c "$POST_PACK"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nuget-prerelease-${{ steps.version.outputs.version }}
+          path: ${{ env.out_folder }}
+
+      # nightly-feed-config is private, and its org-level Actions access doesn't reach public
+      # repos, so it's checked out with the org PAT (NIGHTLY_FEED_PAT, visible to all repos)
+      # and used by path. The caller passes its secrets with `secrets: inherit`.
+      - name: checkout nightly-feed-config
+        if: inputs.publish
+        uses: actions/checkout@v7
+        with:
+          repository: Jumoo/nightly-feed-config
+          token: ${{ secrets.NIGHTLY_FEED_PAT }}
+          path: .nightly-feed-config
+
+      - name: publish to nightly feed
+        if: inputs.publish
+        uses: ./.nightly-feed-config
+        with:
+          packages: ${{ env.out_folder }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      # next-{major} (next-17), so a plain `npm install` still gets the latest release and
+      # the v17 and v18 nightlies don't share one tag. A re-run has the same run number, so
+      # a version already on npmjs.org is skipped.
+      - name: publish npm packages
+        if: inputs.publish && inputs.npm_folders != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_SCRIPT: ${{ inputs.npm_build_script }}
+        run: |
+          set -e
+          # trusted publishing needs npm >= 11.5.1; the npm bundled with setup-node may be older
+          npm install -g npm@^11.5.1
+          while read -r f; do [ -z "$f" ] && continue
+            (
+              cd "$f"
+              [ -n "$BUILD_SCRIPT" ] && npm run "$BUILD_SCRIPT"
+              name=$(node -p "require('./package.json').name")
+              if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+                echo "::notice::$name $VERSION is already on npmjs.org - skipping"
+              else
+                npm publish --tag "next-${VERSION%%.*}"
+              fi
+            )
+          done <<< "$NPM_FOLDERS"
