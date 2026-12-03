@@ -169,7 +169,10 @@ jobs:
           cache: npm
           cache-dependency-path: "**/package-lock.json"
 
+      # a repo without global.json (uSync.Complete) sets dotnet up in its own build action;
+      # the runner's preinstalled SDK is enough for the version step before that
       - uses: actions/setup-dotnet@v6
+        if: hashFiles('global.json') != ''
         with:
           global-json-file: global.json
           # the cache keys on lock files, and setup-dotnet fails when there are none
