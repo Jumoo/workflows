@@ -23,6 +23,10 @@ inputs:
     description: The NuGet feed to push to.
     required: false
     default: https://api.nuget.org/v3/index.json
+  push:
+    description: "'false' logs in and lists the packages without pushing, to check the trusted publishing policy."
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -43,6 +47,7 @@ runs:
     # --skip-duplicate, so re-running a release is a no-op rather than a failure. Symbol
     # packages (.snupkg) next to the .nupkg files are pushed with them.
     - name: push to nuget
+      if: inputs.push == 'true'
       shell: bash
       env:
         NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
@@ -52,3 +57,10 @@ runs:
         set -e
         ls -1 "$FOLDER"/*.nupkg
         dotnet nuget push "$FOLDER/*.nupkg" --api-key "$NUGET_API_KEY" --source "$SOURCE" --skip-duplicate
+
+    - name: not pushed (login check only)
+      if: inputs.push != 'true'
+      shell: bash
+      run: |
+        ls -1 "${{ runner.temp }}/release"/*.nupkg
+        echo "::notice::NuGet login worked; push is off, so nothing was published"
