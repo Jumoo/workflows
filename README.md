@@ -49,6 +49,27 @@ jobs:
       # test_project: ./tests/Jumoo.Foo.Tests/Jumoo.Foo.Tests.csproj
 ```
 
+### Repos that build more than one project
+
+All optional; leave them out and the build is as above.
+
+| Input | Use |
+| --- | --- |
+| `projects` | More projects or a CI solution, one per line, restored, built and scanned in order after `package_project` (which can then be left out). |
+| `client_folders` | More client folders, one per line. |
+| `test_projects` | More test projects, or a solution, one per line. |
+| `locked_mode: false` | Repos without `packages.lock.json` files. |
+| `runs_on: windows-latest` | Only if the build needs Windows: it bills at twice the Linux rate. |
+| `setup_node: true` | A csproj that builds its own client during `dotnet build`. |
+
+```yaml
+    with:
+      projects: |
+        ./uSync.Hangfire/uSync.Hangfire.csproj
+        ./uSync.Complete.Hangfire/uSync.Complete.Hangfire.csproj
+      locked_mode: false
+```
+
 Keep the caller's triggers as above even if they look broader than needed. Triggers
 can't move into the shared workflow, so the decisions (skip drafts, which job runs on
 which event) are made here, and the caller rarely has to change.
