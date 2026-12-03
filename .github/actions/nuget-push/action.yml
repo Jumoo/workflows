@@ -1,0 +1,66 @@
+name: Push release packages to NuGet
+description: >-
+  Downloads the packages the shared release workflow built and pushes them to nuget.org
+  with trusted publishing. Used by the publish job in each repo's own release.yml.
+
+# Why this is an action and not part of the shared release workflow: NuGet trusted publishing
+# matches the workflow named in the OIDC token's job_workflow_ref, which for a job inside a
+# reusable workflow from another repo is that reusable workflow, so the exchange fails
+# (NuGet/NuGetGallery#11000). A composite action runs inside the caller's own job, so the
+# token still names the repo's release.yml and the `nuget` environment the policy expects.
+#
+# The calling job needs `environment: nuget` and `permissions: id-token: write`.
+
+inputs:
+  artifact:
+    description: The build artifact holding the .nupkg files (the shared release workflow's `artifact` output).
+    required: true
+  user:
+    description: The nuget.org account that owns the trusted publishing policy.
+    required: false
+    default: Jumoo
+  source:
+    description: The NuGet feed to push to.
+    required: false
+    default: https://api.nuget.org/v3/index.json
+  push:
+    description: "'false' logs in and lists the packages without pushing, to check the trusted publishing policy."
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: ${{ runner.temp }}/release
+
+    # exchanges this job's OIDC token for a short lived push key, so there is no
+    # long lived NuGet secret anywhere
+    - name: nuget login
+      id: login
+      uses: NuGet/login@v1
+      with:
+        user: ${{ inputs.user }}
+
+    # --skip-duplicate, so re-running a release is a no-op rather than a failure. Symbol
+    # packages (.snupkg) next to the .nupkg files are pushed with them.
+    - name: push to nuget
+      if: inputs.push == 'true'
+      shell: bash
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        SOURCE: ${{ inputs.source }}
+        FOLDER: ${{ runner.temp }}/release
+      run: |
+        set -e
+        ls -1 "$FOLDER"/*.nupkg
+        dotnet nuget push "$FOLDER/*.nupkg" --api-key "$NUGET_API_KEY" --source "$SOURCE" --skip-duplicate
+
+    - name: not pushed (login check only)
+      if: inputs.push != 'true'
+      shell: bash
+      run: |
+        ls -1 "${{ runner.temp }}/release"/*.nupkg
+        echo "::notice::NuGet login worked; push is off, so nothing was published"

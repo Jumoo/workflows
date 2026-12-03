@@ -1,0 +1,531 @@
+name: Release (shared)
+
+# Reusable release for Jumoo package repos. Builds and packs a tagged release, writes the
+# CycloneDX SBOMs (EU CRA), publishes any npm packages, and attaches the SBOMs to the
+# GitHub release. It does NOT push to NuGet: the caller's own `publish` job does that with
+# the Jumoo/workflows nuget-push action, because NuGet trusted publishing rejects a token
+# from a job inside a reusable workflow in another repo (NuGet/NuGetGallery#11000). See
+# README.md for the caller.
+#
+# Run from the caller's events:
+# - push of a version tag (v1.2.3 or release/v1.2.3): a release. `publish` output is true.
+# - workflow_dispatch with release_tag set: releases that existing tag (a re-run).
+# - workflow_dispatch without it: a rehearsal. Builds, packs and writes SBOMs exactly as a
+#   release does, versioned {next}-rehearsal.{run}, and publishes nothing.
+#
+# Permissions: the caller grants contents: write (for the GitHub release) and id-token:
+# write (npm trusted publishing, which names the caller's release.yml). Each job here takes
+# only what it needs.
+#
+# COMPATIBILITY: callers pin @v1, which we move forward. Inputs may be added, never
+# removed or renamed, and a new input's default must leave existing callers building
+# exactly as before. Anything else is v2.
+
+on:
+  workflow_call:
+    inputs:
+      package_project:
+        description: The package project's .csproj. Packed unless pack_projects is set.
+        required: false
+        type: string
+        default: ""
+      projects:
+        description: >-
+          More projects or solutions to restore and build, one per line, after package_project.
+          Packed too when neither package_project nor pack_projects is set (a CI solution).
+        required: false
+        type: string
+        default: ""
+      pack_projects:
+        description: The projects (or a solution) to pack, one per line, when that isn't simply package_project.
+        required: false
+        type: string
+        default: ""
+      expected_packages:
+        description: Fail unless the pack produces exactly this many .nupkg files. 0 skips the check.
+        required: false
+        type: number
+        default: 0
+      client_folder:
+        description: The backoffice client folder holding package.json, installed and built before the dotnet build.
+        required: false
+        type: string
+        default: ""
+      client_folders:
+        description: More client folders, one per line.
+        required: false
+        type: string
+        default: ""
+      setup_node:
+        description: Install Node even with no client folder set, for repos whose csproj builds its own client.
+        required: false
+        type: boolean
+        default: false
+      test_project:
+        description: A test project to restore (not locked) and run before packing. Empty for none.
+        required: false
+        type: string
+        default: ""
+      test_projects:
+        description: More test projects, one per line.
+        required: false
+        type: string
+        default: ""
+      locked_mode:
+        description: Restore with --locked-mode. Turn off for repos without packages.lock.json files.
+        required: false
+        type: boolean
+        default: true
+      build_action:
+        description: >-
+          Build with the repo's own ./.github/actions/build-and-test composite action (given
+          configuration and version) instead of the restore/build steps here.
+        required: false
+        type: boolean
+        default: false
+      post_build:
+        description: A bash command run after the build and tests, from the repo root. Empty for none.
+        required: false
+        type: string
+        default: ""
+      post_pack:
+        description: >-
+          A bash command run after the pack, from the repo root, to check the packages
+          ($OUT_FOLDER holds them, $VERSION is the version). Empty for none.
+        required: false
+        type: string
+        default: ""
+      first_version:
+        description: The version a rehearsal builds towards when the branch has no release tag yet.
+        required: false
+        type: string
+        default: ""
+      version_prefix_project:
+        description: >-
+          A project whose VersionPrefix (Directory.Build.props) the release tag must match;
+          a rehearsal is versioned from it too.
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: >-
+          On workflow_dispatch, an existing tag to release (e.g. v17.8.0), checked out and
+          published like a tag push. Empty is a rehearsal. Ignored on a tag push.
+        required: false
+        type: string
+        default: ""
+      npm_folders:
+        description: Folders holding an npm package to publish with the release, one per line.
+        required: false
+        type: string
+        default: ""
+      npm_build_script:
+        description: An npm script run in each npm folder before it is packed (e.g. client:build). Empty for none.
+        required: false
+        type: string
+        default: ""
+      attach_packages:
+        description: Attach the .nupkg files to the GitHub release as well as the SBOMs.
+        required: false
+        type: boolean
+        default: false
+      draft_release:
+        description: When this workflow has to create the GitHub release (a tag pushed by hand), create it as a draft.
+        required: false
+        type: boolean
+        default: false
+      runs_on:
+        description: Runner for the build job. windows-latest bills at twice ubuntu-latest.
+        required: false
+        type: string
+        default: ubuntu-latest
+    outputs:
+      version:
+        description: The version that was built.
+        value: ${{ jobs.package.outputs.version }}
+      publish:
+        description: "'true' for a release (tag push or release_tag), 'false' for a rehearsal."
+        value: ${{ jobs.package.outputs.publish }}
+      artifact:
+        description: The build artifact holding the .nupkg files, for the nuget-push action.
+        value: ${{ jobs.package.outputs.artifact }}
+
+env:
+  config: Release
+  out_folder: ./build-out/
+
+jobs:
+  package:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      artifact: release-${{ steps.version.outputs.version }}
+    env:
+      PROJECTS: |
+        ${{ inputs.package_project }}
+        ${{ inputs.projects }}
+      PACK: ${{ inputs.pack_projects || inputs.package_project || inputs.projects }}
+      CLIENTS: |
+        ${{ inputs.client_folder }}
+        ${{ inputs.client_folders }}
+      TESTS: |
+        ${{ inputs.test_project }}
+        ${{ inputs.test_projects }}
+      NPM_FOLDERS: ${{ inputs.npm_folders }}
+      LOCKED: ${{ inputs.locked_mode && '--locked-mode' || '' }}
+      HAS_CLIENT: ${{ inputs.client_folder != '' || inputs.client_folders != '' }}
+      HAS_TESTS: ${{ inputs.test_project != '' || inputs.test_projects != '' }}
+      # the tag being released: the pushed tag, or release_tag on a dispatch; empty for a rehearsal
+      TAG: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) && github.ref_name || (github.event_name == 'workflow_dispatch' && inputs.release_tag || '') }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag) || github.ref }}
+          # full history: the branch check and the rehearsal version walk the history
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        if: env.HAS_CLIENT == 'true' || inputs.setup_node || inputs.npm_folders != ''
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: "**/package-lock.json"
+
+      # a repo without global.json (uSync.Complete) sets dotnet up in its own build action
+      - uses: actions/setup-dotnet@v6
+        if: hashFiles('global.json') != ''
+        with:
+          global-json-file: global.json
+          cache: ${{ hashFiles('**/packages.lock.json') != '' }}
+          cache-dependency-path: "**/packages.lock.json"
+
+      - name: check inputs
+        run: |
+          if [ -z "$(printf '%s' "$PACK" | tr -d '[:space:]')" ]; then
+            echo "::error::set package_project, projects or pack_projects in the calling workflow"
+            exit 1
+          fi
+
+      # A release takes its version from the tag (v1.2.3, release/v1.2.3, with an optional
+      # -suffix). A rehearsal builds {next patch after the last release tag}-rehearsal.{run}.
+      - name: work out the version
+        id: version
+        env:
+          FIRST_VERSION: ${{ inputs.first_version }}
+          PREFIX_PROJECT: ${{ inputs.version_prefix_project }}
+        run: |
+          prefix=""
+          if [ -n "$PREFIX_PROJECT" ]; then
+            prefix=$(dotnet msbuild "$PREFIX_PROJECT" -getProperty:VersionPrefix -nologo 2>/dev/null | tr -d '[:space:]')
+            if ! echo "$prefix" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::VersionPrefix of $PREFIX_PROJECT is '$prefix', expected {major}.{minor}.{patch}"
+              exit 1
+            fi
+          fi
+
+          if [ -n "$TAG" ]; then
+            version="${TAG#release/}"; version="${version#v}"
+            if ! printf '%s' "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "::error::Tag '$TAG' is not v{major}.{minor}.{patch}[-suffix]"
+              exit 1
+            fi
+            if [ -n "$prefix" ] && [ "${version%%-*}" != "$prefix" ]; then
+              echo "::error::Tag version '${version%%-*}' does not match VersionPrefix '$prefix'. Bump one of them so they agree."
+              exit 1
+            fi
+            publish=true
+            echo "### Releasing \`$version\` from $TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [ -n "$prefix" ]; then
+              base="$prefix"
+            else
+              latest=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              if [ -n "$latest" ]; then
+                IFS='.' read -r major minor patch <<< "$latest"
+                base="${major}.${minor}.$((patch + 1))"
+              else
+                base="${FIRST_VERSION:-0.0.0}"
+              fi
+            fi
+            version="${base}-rehearsal.${GITHUB_RUN_NUMBER}"
+            publish=false
+            {
+              echo "### Rehearsal \`$version\`"
+              echo
+              echo "Everything up to publishing runs; nothing is pushed and no release is made."
+              echo "Push a version tag to release."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "Version $version (publish: $publish)"
+
+      # The tag has to be on a release branch: main or v{major}/main, or, for a prerelease
+      # tag, its own v{major}/{major.minor.patch} branch. Fails closed if the fetch brings
+      # no branches.
+      - name: check the tag is on a release branch
+        if: env.TAG != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*' --quiet
+          branches=$(git branch -r --contains HEAD --format='%(refname:short)')
+          echo "Tagged commit is on:"; echo "$branches" | sed 's/^/  /'
+          base="${VERSION%%-*}"; major="${base%%.*}"
+          if printf '%s\n' "$branches" | grep -qxE "origin/(v${major}/)?main"; then
+            echo "On a release branch"
+          elif [ "$VERSION" != "$base" ] && printf '%s\n' "$branches" | grep -qxF "origin/v${major}/${base}"; then
+            echo "Prerelease tag on its release branch v${major}/${base}"
+          else
+            echo "::error::Tag $TAG is not on main or v${major}/main (or, for a prerelease, v${major}/${base}) - refusing to publish"
+            exit 1
+          fi
+
+      # stamped before the build, so a client that reads its own package.json gets it too
+      - name: stamp npm package versions
+        if: inputs.npm_folders != ''
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r f; do [ -z "$f" ] && continue
+            (cd "$f" && npm version "$VERSION" --no-git-tag-version --allow-same-version)
+          done <<< "$NPM_FOLDERS"
+
+      - name: build and test (repo action)
+        if: inputs.build_action
+        uses: ./.github/actions/build-and-test
+        with:
+          configuration: ${{ env.config }}
+          version: ${{ steps.version.outputs.version }}
+
+      # wwwroot is gitignored, so the client has to be built before the dotnet build, or
+      # the package ships with no backoffice assets.
+      - name: build client
+        if: ${{ !inputs.build_action && env.HAS_CLIENT == 'true' }}
+        run: |
+          set -e
+          while read -r c; do [ -z "$c" ] && continue
+            echo "::group::client - $c"; (cd "$c" && npm ci && npm run build); echo "::endgroup::"
+          done <<< "$CLIENTS"
+
+      - name: restore
+        if: ${{ !inputs.build_action }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet restore "$p" $LOCKED -p:Configuration=${{ env.config }}
+          done <<< "$PROJECTS"
+
+      - name: build
+        if: ${{ !inputs.build_action }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet build "$p" -c ${{ env.config }} --no-restore -p:ContinuousIntegrationBuild=true \
+              -p:Version="$VERSION" -p:InformationalVersion="$VERSION"
+          done <<< "$PROJECTS"
+
+      - name: test
+        if: ${{ !inputs.build_action && env.HAS_TESTS == 'true' }}
+        run: |
+          set -e
+          while read -r t; do [ -z "$t" ] && continue
+            dotnet restore "$t"
+            dotnet test "$t" -c ${{ env.config }} --no-restore
+          done <<< "$TESTS"
+
+      - name: post-build check
+        if: inputs.post_build != ''
+        env:
+          POST_BUILD: ${{ inputs.post_build }}
+        run: bash -c "$POST_BUILD"
+
+      - name: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -e
+          while read -r p; do [ -z "$p" ] && continue
+            dotnet pack "$p" -c ${{ env.config }} --no-restore --output ${{ env.out_folder }} \
+              -p:Version="$VERSION" -p:InformationalVersion="$VERSION" -p:ContinuousIntegrationBuild=true
+          done <<< "$PACK"
+          ls -1 ${{ env.out_folder }}*.nupkg
+
+      - name: check the package count
+        if: inputs.expected_packages > 0
+        env:
+          EXPECTED: ${{ inputs.expected_packages }}
+        run: |
+          count=$(ls -1 ${{ env.out_folder }}*.nupkg 2>/dev/null | wc -l)
+          if [ "$count" -ne "$EXPECTED" ]; then
+            echo "::error::expected $EXPECTED .nupkg, found $count - a project was added to or dropped from the pack"
+            exit 1
+          fi
+
+      - name: post-pack check
+        if: inputs.post_pack != ''
+        env:
+          POST_PACK: ${{ inputs.post_pack }}
+          OUT_FOLDER: ${{ env.out_folder }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash -c "$POST_PACK"
+
+      # packed here, published from the tarball by the npm job, so what ships is what was built
+      - name: pack npm packages
+        if: inputs.npm_folders != ''
+        env:
+          BUILD_SCRIPT: ${{ inputs.npm_build_script }}
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/npm-out"
+          while read -r f; do [ -z "$f" ] && continue
+            (
+              cd "$f"
+              if [ -n "$BUILD_SCRIPT" ]; then npm run "$BUILD_SCRIPT"; fi
+              npm pack --pack-destination "$GITHUB_WORKSPACE/npm-out"
+            )
+          done <<< "$NPM_FOLDERS"
+
+      # CRA (Annex I part II): a CycloneDX SBOM for each package this release ships, plus
+      # one for each backoffice client's runtime npm dependencies (dev dependencies are
+      # build tools and @umbraco-cms/* is external, so neither ships; an empty list is a
+      # valid answer). Package ids come from the .nupkg file names, so this needs no list.
+      - name: generate SBOMs
+        run: |
+          set -euo pipefail
+          out="${{ env.out_folder }}"
+          dotnet tool install --global CycloneDX --version 6.3.2 > /dev/null
+          projects=$(git ls-files '*.csproj')
+          for pkg in "$out"*.nupkg; do
+            file=$(basename "$pkg" .nupkg)
+            id=$(printf '%s' "$file" | sed -E 's/\.[0-9]+\..*$//')
+            version=${file#"$id".}
+            project=$(printf '%s\n' "$projects" | grep -E "(^|/)${id}\.csproj$" | head -1 || true)
+            if [ -z "$project" ]; then
+              for p in $projects; do
+                if [ "$(dotnet msbuild "$p" -getProperty:PackageId 2> /dev/null | tr -d '\r')" = "$id" ]; then
+                  project=$p
+                  break
+                fi
+              done
+            fi
+            if [ -z "$project" ]; then
+              echo "::error::no project in the repo builds package $id"
+              exit 1
+            fi
+            echo "$id $version <- $project"
+            dotnet CycloneDX "$project" --recursive --disable-package-restore \
+              --set-type Library --set-name "$id" --set-version "$version" \
+              --output-format Json --output "$out" --filename "$id.$version.nuget.cdx.json"
+          done
+          for lock in $(git ls-files '*package-lock.json'); do
+            dir=$(dirname "$lock")
+            [ -d "$dir/node_modules" ] || continue
+            echo "npm <- $dir"
+            (cd "$dir" && npx --yes @cyclonedx/cyclonedx-npm@7.0.1 --omit dev --output-format JSON \
+              --output-file "$GITHUB_WORKSPACE/$out$(basename "$PWD").npm.cdx.json")
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ steps.version.outputs.version }}
+          path: ${{ env.out_folder }}
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.npm_folders != ''
+        with:
+          name: npm-${{ steps.version.outputs.version }}
+          path: npm-out
+
+  # A release (not a prerelease tag) goes on `latest` unless a higher version is already
+  # there (a fix to an older major), which goes on `latest-{major}`; a prerelease on
+  # `next-{major}`. A version already on npmjs.org is skipped, so a re-run is safe.
+  npm:
+    needs: package
+    if: needs.package.outputs.publish == 'true' && inputs.npm_folders != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-${{ needs.package.outputs.version }}
+          path: npm-out
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: publish npm packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          set -e
+          # trusted publishing needs npm >= 11.5.1; the npm bundled with setup-node may be older
+          npm install -g npm@^11.5.1
+          major="${VERSION%%.*}"
+          for tgz in npm-out/*.tgz; do
+            name=$(tar -xOzf "$tgz" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0)).name")
+            if npm view "$name@$VERSION" version >/dev/null 2>&1; then
+              echo "::notice::$name $VERSION is already on npmjs.org - skipping"; continue
+            fi
+            if [ "$VERSION" != "${VERSION%%-*}" ]; then
+              tag="next-${major}"
+            else
+              current=$(npm view "$name" dist-tags.latest 2>/dev/null || true)
+              highest=$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -1)
+              if [ -z "$current" ] || [ "$highest" = "$VERSION" ]; then tag=latest; else tag="latest-${major}"; fi
+            fi
+            echo "Publishing $name $VERSION with dist-tag $tag"
+            npm publish "$tgz" --tag "$tag"
+          done
+
+  # Attaches the SBOMs (and, with attach_packages, the packages) to the GitHub release, so
+  # they are kept with the release for the CRA's 10 years. /release creates the release
+  # before the tag exists; a tag pushed by hand has none yet, so one is made here.
+  github-release:
+    needs: package
+    if: needs.package.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          path: release
+
+      - name: attach to the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ (github.event_name == 'workflow_dispatch' && inputs.release_tag) || github.ref_name }}
+          ATTACH_PACKAGES: ${{ inputs.attach_packages }}
+          DRAFT: ${{ inputs.draft_release }}
+        run: |
+          set -e
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            flags=""
+            case "$TAG" in *-*) flags="--prerelease" ;; esac
+            [ "$DRAFT" = "true" ] && flags="$flags --draft"
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes $flags
+          fi
+          files=(release/*.cdx.json)
+          if [ "$ATTACH_PACKAGES" = "true" ]; then
+            files+=(release/*.nupkg)
+            compgen -G "release/*.snupkg" > /dev/null && files+=(release/*.snupkg)
+          fi
+          gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
