@@ -321,19 +321,30 @@ jobs:
           name: nuget-prerelease-${{ steps.version.outputs.version }}
           path: ${{ env.out_folder }}
 
-      # nightly-feed-config is private, and its org-level Actions access doesn't reach public
-      # repos, so it's checked out with the org PAT (NIGHTLY_FEED_PAT, visible to all repos)
-      # and used by path. The caller passes its secrets with `secrets: inherit`.
-      - name: checkout nightly-feed-config
-        if: inputs.publish
+      # nightly-feed-config is private. Private repos in the Jumoo org reach it through the
+      # org's Actions access, so they use it directly. That access doesn't reach public repos,
+      # which check it out with the org PAT (NIGHTLY_FEED_PAT) and use it by path. The caller
+      # passes its secrets with `secrets: inherit`.
+      - name: publish to nightly feed
+        if: inputs.publish && github.event.repository.private
+        uses: Jumoo/nightly-feed-config@main
+        with:
+          packages: ${{ env.out_folder }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+      - name: checkout nightly-feed-config (public repo)
+        if: inputs.publish && !github.event.repository.private
         uses: actions/checkout@v7
         with:
           repository: Jumoo/nightly-feed-config
           token: ${{ secrets.NIGHTLY_FEED_PAT }}
           path: .nightly-feed-config
 
-      - name: publish to nightly feed
-        if: inputs.publish
+      - name: publish to nightly feed (public repo)
+        if: inputs.publish && !github.event.repository.private
         uses: ./.nightly-feed-config
         with:
           packages: ${{ env.out_folder }}
