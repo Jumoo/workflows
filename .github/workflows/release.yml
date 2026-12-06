@@ -490,7 +490,8 @@ jobs:
               if [ -z "$current" ] || [ "$highest" = "$VERSION" ]; then tag=latest; else tag="latest-${major}"; fi
             fi
             echo "Publishing $name $VERSION with dist-tag $tag"
-            npm publish "$tgz" --tag "$tag"
+            # "./" so npm reads a local file; "npm-out/x.tgz" alone is taken as a GitHub owner/repo
+            npm publish "./$tgz" --tag "$tag"
           done
 
   # Attaches the SBOMs (and, with attach_packages, the packages) to the GitHub release, so
