@@ -119,6 +119,12 @@ on:
         required: false
         type: string
         default: ""
+      npm_environment:
+        description: Environment the npm publish job runs in. npm's trusted publisher for each
+          package names the caller's release.yml and this environment, so it must match.
+        required: false
+        type: string
+        default: "nuget"
       npm_build_script:
         description: An npm script run in each npm folder before it is packed (e.g. client:build). Empty for none.
         required: false
@@ -454,6 +460,9 @@ jobs:
   npm:
     needs: package
     if: needs.package.outputs.publish == 'true' && inputs.npm_folders != ''
+    # the trusted publisher on npmjs.org names this environment; without it the token
+    # exchange fails with ENEEDAUTH
+    environment: ${{ inputs.npm_environment }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
