@@ -253,7 +253,7 @@ jobs:
             if [ -n "$prefix" ]; then
               base="$prefix"
             else
-              latest=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+              latest=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
               if [ -n "$latest" ]; then
                 IFS='.' read -r major minor patch <<< "$latest"
                 base="${major}.${minor}.$((patch + 1))"
