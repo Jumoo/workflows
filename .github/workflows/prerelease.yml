@@ -189,11 +189,19 @@ jobs:
       # {next patch after the last release tag on this branch}-prerelease.{run number}.
       # Tags may be v1.2.3, 1.2.3 or release/1.2.3. --merged HEAD keeps to tags on this
       # branch, so a v18 tag never sets a v17 nightly's version.
+      #
+      # Only tags in the branch's own major count. Forward merges bring the older line's
+      # tags into the newer branch's history, so without this a v19/main nightly took the
+      # highest v18 tag and went out as 18.x.y-prerelease. The major comes from the branch
+      # name (v19/main, v19/feature/x); on any other branch it is the highest major among
+      # the tags. With no release in that major yet, first_version is used if set, else
+      # {major}.0.0.
       - name: compute prerelease version
         id: version
         env:
           FIRST_VERSION: ${{ inputs.first_version }}
           PREFIX_PROJECT: ${{ inputs.version_prefix_project }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           if [ -n "$PREFIX_PROJECT" ]; then
             base=$(dotnet msbuild "$PREFIX_PROJECT" -getProperty:VersionPrefix -nologo 2>/dev/null | tr -d '[:space:]')
@@ -203,14 +211,26 @@ jobs:
             fi
             echo "VersionPrefix: $base"
           else
-            latest=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sort -V | tail -1)
+            tags=$(git tag --merged HEAD | sed -E 's#^(release/)?[vV]?##' | { grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' || true; })
+            if [[ "$BRANCH" =~ ^[vV]([0-9]+)/ ]]; then
+              major="${BASH_REMATCH[1]}"
+            else
+              major=$(printf '%s\n' "$tags" | { grep -E '^[0-9]' || true; } | cut -d. -f1 | sort -n | tail -1)
+            fi
+            latest=""
+            if [ -n "$major" ]; then
+              latest=$(printf '%s\n' "$tags" | { grep -E "^${major}\." || true; } | sort -V | tail -1)
+            fi
             if [ -n "$latest" ]; then
-              IFS='.' read -r major minor patch <<< "$latest"
-              base="${major}.${minor}.$((patch + 1))"
-              echo "Last release: $latest -> next: $base"
+              IFS='.' read -r maj minor patch <<< "$latest"
+              base="${maj}.${minor}.$((patch + 1))"
+              echo "Last ${major}.x release: $latest -> next: $base"
             elif [ -n "$FIRST_VERSION" ]; then
               base="$FIRST_VERSION"
-              echo "No release tag on this branch yet -> first release: $base"
+              echo "No ${major}.x release tag on this branch yet -> first release: $base"
+            elif [ -n "$major" ] && [ -n "$tags" ]; then
+              base="${major}.0.0"
+              echo "No ${major}.x release on this branch yet -> first release: $base"
             else
               echo "::error::No release tag on this branch; set first_version in the calling workflow"
               exit 1
