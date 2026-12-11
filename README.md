@@ -62,6 +62,7 @@ All optional; leave them out and the build is as above.
 | `test_projects` | More test projects, or a solution, one per line. |
 | `locked_mode: false` | Repos without `packages.lock.json` files. |
 | `runs_on: windows-latest` | Only if the build needs Windows: it bills at twice the Linux rate. |
+| `runs_on: ${{ vars.RUNNER \|\| 'ubuntu-latest' }}` | The package templates pass this, so the `RUNNER` variable moves a repo onto our self-hosted runner. On a self-hosted runner (`runner.environment == 'self-hosted'`) setup-node and setup-dotnet skip the GitHub cache: the runner keeps its own on disk. A `build_action` repo's own action needs the same `cache:` expression. |
 | `setup_node: true` | A csproj that builds its own client during `dotnet build`. |
 | `post_build` | A bash command run after the build and tests, for a repo-specific check (uSync runs its schema generator). |
 | `build_action: true` | The repo has its own `./.github/actions/build-and-test` composite action, shared with its `prerelease.yml` and `release.yml`. That action does the build (with `collect-coverage`, and `check-format` when `client_format` is set); this workflow adds the vulnerability scan. `projects` still names what to scan, `client_folder(s)` what to `npm audit`. Used by uSync.Complete and Jumoo.Processing. |
