@@ -202,7 +202,9 @@ jobs:
         if: env.HAS_CLIENT == 'true' || inputs.setup_node || inputs.npm_folders != ''
         with:
           node-version: 24
-          cache: npm
+          # no GitHub cache on a self-hosted runner: it keeps its own on disk
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: "**/package-lock.json"
 
       # a repo without global.json (uSync.Complete) sets dotnet up in its own build action
@@ -210,7 +212,8 @@ jobs:
         if: hashFiles('global.json') != ''
         with:
           global-json-file: global.json
-          cache: ${{ hashFiles('**/packages.lock.json') != '' }}
+          # off on a self-hosted runner, as for npm above
+          cache: ${{ runner.environment != 'self-hosted' && hashFiles('**/packages.lock.json') != '' }}
           cache-dependency-path: "**/packages.lock.json"
 
       - name: check inputs

@@ -171,15 +171,19 @@ jobs:
         if: (env.HAS_CLIENT == 'true' || inputs.setup_node) && !inputs.build_action
         with:
           node-version: 24
-          cache: npm
+          # no GitHub cache on a self-hosted runner: it keeps its own on disk, and saving
+          # its shared package folder after every job is the slowest step it has
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
+          package-manager-cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: "**/package-lock.json"
 
       - uses: actions/setup-dotnet@v6
         if: ${{ !inputs.build_action }}
         with:
           global-json-file: global.json
-          # the cache keys on lock files, and setup-dotnet fails when there are none
-          cache: ${{ hashFiles('**/packages.lock.json') != '' }}
+          # the cache keys on lock files, and setup-dotnet fails when there are none.
+          # Off on a self-hosted runner, as for npm above.
+          cache: ${{ runner.environment != 'self-hosted' && hashFiles('**/packages.lock.json') != '' }}
           cache-dependency-path: "**/packages.lock.json"
 
       # Every list step reads its list a line at a time, skipping blanks, and stops at the
@@ -303,6 +307,9 @@ jobs:
         working-directory: .base
         run: |
           set -e
+          # build the base with this job's SDK: a PR that changes the SDK pin (an RC to the
+          # release, say) leaves the base's global.json naming an SDK this job never installed
+          if [ -f "$GITHUB_WORKSPACE/global.json" ]; then cp "$GITHUB_WORKSPACE/global.json" global.json; fi
           out="$RUNNER_TEMP/vuln/base"; mkdir -p "$out"; i=0
           while read -r p; do [ -z "$p" ] && continue; i=$((i+1))
             # a project the PR adds has no base copy; it then counts as empty
