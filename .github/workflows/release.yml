@@ -207,7 +207,9 @@ jobs:
           package-manager-cache: ${{ runner.environment != 'self-hosted' }}
           cache-dependency-path: "**/package-lock.json"
 
-      # a repo without global.json (uSync.Complete) sets dotnet up in its own build action
+      # sets dotnet up from the repo's global.json. Without one this step is skipped, and the
+      # version step below (version_prefix_project) needs a preinstalled SDK: hosted images
+      # have one, the self-hosted runner doesn't (uSync.Complete#335). Repos on it need a global.json.
       - uses: actions/setup-dotnet@v6
         if: hashFiles('global.json') != ''
         with:
