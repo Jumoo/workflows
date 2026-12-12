@@ -415,6 +415,9 @@ jobs:
           set -euo pipefail
           out="${{ env.out_folder }}"
           dotnet tool install --global CycloneDX --version 6.3.2 > /dev/null
+          # GitHub's hosted image has ~/.dotnet/tools on PATH; the self-hosted runner doesn't,
+          # and `dotnet CycloneDX` finds the global tool through PATH
+          export PATH="$PATH:$HOME/.dotnet/tools"
           projects=$(git ls-files '*.csproj')
           for pkg in "$out"*.nupkg; do
             file=$(basename "$pkg" .nupkg)
