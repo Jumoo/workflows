@@ -4,6 +4,11 @@ name: Prerelease (shared)
 # {next patch}-prerelease.{run number}, packs it and pushes the packages to the nightly feed
 # (nightly.jumoo.uk), and any npm packages to npmjs.org under next-{major}.
 #
+# A branch named v{major}/fix/{name} makes a fix build instead: {next patch}-fix.{run number},
+# pushed to the fixes feed (nightly.jumoo.uk/fixes/), with no npm packages. The branch name
+# decides, not an input, because a fix branch starts from the last release tag and so runs
+# the caller as it was at that release.
+#
 # Each repo keeps a short prerelease.yml caller (see README.md) that owns the trigger
 # (workflow_dispatch) and names what to build and pack. The real release is release.yml,
 # from a version tag.
@@ -207,6 +212,16 @@ jobs:
           PREFIX_PROJECT: ${{ inputs.version_prefix_project }}
           BRANCH: ${{ github.ref_name }}
         run: |
+          feed=nightly
+          label=prerelease
+          if [[ "$BRANCH" =~ ^[vV][0-9]+/fix/ ]]; then
+            feed=fixes
+            label=fix
+            # on a fix branch VersionPrefix is still the version already released, and a
+            # -fix build of that sorts below it, so count on from the tags instead
+            PREFIX_PROJECT=""
+          fi
+          echo "feed=$feed" >> "$GITHUB_OUTPUT"
           if [ -n "$PREFIX_PROJECT" ]; then
             base=$(dotnet msbuild "$PREFIX_PROJECT" -getProperty:VersionPrefix -nologo 2>/dev/null | tr -d '[:space:]')
             if ! echo "$base" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -240,9 +255,9 @@ jobs:
               exit 1
             fi
           fi
-          version="${base}-prerelease.${GITHUB_RUN_NUMBER}"
+          version="${base}-${label}.${GITHUB_RUN_NUMBER}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "### Prerelease \`$version\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Prerelease \`$version\` ($feed feed)" >> "$GITHUB_STEP_SUMMARY"
 
       # stamped before the build, so a client that reads its own package.json gets it too
       - name: stamp npm package versions
@@ -358,11 +373,12 @@ jobs:
           token: ${{ secrets.NIGHTLY_FEED_PAT }}
           path: .nightly-feed-config
 
-      - name: publish to nightly feed
+      - name: publish to the feed
         if: inputs.publish
         uses: ./.nightly-feed-config
         with:
           packages: ${{ env.out_folder }}
+          feed: ${{ steps.version.outputs.feed }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -372,7 +388,7 @@ jobs:
       # the v17 and v18 nightlies don't share one tag. A re-run has the same run number, so
       # a version already on npmjs.org is skipped.
       - name: publish npm packages
-        if: inputs.publish && inputs.npm_folders != ''
+        if: inputs.publish && inputs.npm_folders != '' && steps.version.outputs.feed == 'nightly'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD_SCRIPT: ${{ inputs.npm_build_script }}
