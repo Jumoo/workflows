@@ -11,7 +11,7 @@ is secret: secrets come from the calling repo.
 
 | File | Does |
 | --- | --- |
-| `dotnet-build.yml` | Builds and tests the package project on non-draft PRs, nightly on each changed `{version}/main`, and on demand. Scans NuGet and npm dependencies: a PR fails if it adds a high or critical advisory. |
+| `dotnet-build.yml` | Builds and tests the package project on non-draft PRs and on demand. Scans NuGet and npm dependencies: a PR fails if it adds a high or critical advisory. |
 | `release.yml` | On a version tag: builds, packs, writes CycloneDX SBOMs, publishes npm packages and attaches the SBOMs to the GitHub release. Run by hand, a rehearsal that publishes nothing. The NuGet push is the caller's own job, with the `nuget-push` action. |
 | `prerelease.yml` | On demand: builds the branch as `{next patch}-prerelease.{run}`, packs it and pushes it to nightly.jumoo.uk, plus any npm packages to npmjs.org under `next-{major}`. `publish: false` is a dry run. |
 
@@ -28,17 +28,13 @@ on:
     branches: ["main", "*/main"]
     paths-ignore:
       - "**.md"
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
-# event_name keeps the nightly dispatcher out of the group of the build it dispatches.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
-  actions: write # the nightly job dispatches this workflow on each changed branch
   contents: read
 
 jobs:

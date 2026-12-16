@@ -9,8 +9,9 @@ name: Build (shared)
 # - pull_request: builds every PR that isn't a draft. Drafts are skipped so work still
 #   landing on a PR costs no Actions minutes; marking it ready for review builds it.
 #   Dependabot PRs are never drafts, so they build straight away.
-# - schedule: dispatches a build on each {version}/main with a commit in the last day,
-#   so each branch builds with its own caller file.
+# - schedule: does nothing. PRs are built before they merge, so there is no nightly build.
+#   Callers that still have the trigger get a run with every job skipped, which uses no
+#   minutes; drop the trigger when next editing one.
 # - workflow_dispatch: builds the branch it was run on.
 #
 # Every build also scans NuGet and npm dependencies for vulnerabilities (EU CRA,
@@ -95,7 +96,7 @@ on:
         type: string
         default: ubuntu-latest
       workflow_file:
-        description: The CALLER's workflow file name, which the nightly job dispatches on each branch.
+        description: Unused since the nightly build was removed. Kept so callers that set it still work.
         required: false
         type: string
         default: dotnet-build.yml
@@ -107,36 +108,6 @@ env:
   config: Release
 
 jobs:
-  # Schedules only run on the default branch, so this job dispatches the build on each
-  # release branch that changed, rather than building it here. Needs the caller to grant
-  # actions: write.
-  nightly:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      WORKFLOW_FILE: ${{ inputs.workflow_file }}
-    steps:
-      - name: dispatch a build for each branch changed in the last day
-        run: |
-          since=$(date -u -d '25 hours ago' +%s)
-          gh api "repos/$GITHUB_REPOSITORY/branches" --paginate -q '.[].name' \
-            | grep -E '^(v[0-9]+/)?main$' \
-            | while read -r branch; do
-                committed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" -q .commit.committer.date)
-                if [ "$(date -u -d "$committed" +%s)" -ge "$since" ]; then
-                  echo "$branch changed $committed - building"
-                  # an old branch (v13/main) may not have this workflow; don't let it stop the rest
-                  gh workflow run "$WORKFLOW_FILE" --repo "$GITHUB_REPOSITORY" --ref "$branch" \
-                    || echo "::warning::couldn't dispatch a build on $branch"
-                else
-                  echo "$branch unchanged since $committed - skipping"
-                fi
-              done
-
   build-project:
     # Skipped on a draft: no runner starts, and GitHub won't merge a draft, so the skip
     # can't let unbuilt work through.
