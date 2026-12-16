@@ -13,7 +13,7 @@ is secret: secrets come from the calling repo.
 | --- | --- |
 | `dotnet-build.yml` | Builds and tests the package project on non-draft PRs and on demand. Scans NuGet and npm dependencies: a PR fails if it adds a high or critical advisory. |
 | `release.yml` | On a version tag: builds, packs, writes CycloneDX SBOMs, publishes npm packages and attaches the SBOMs to the GitHub release. Run by hand, a rehearsal that publishes nothing. The NuGet push is the caller's own job, with the `nuget-push` action. |
-| `prerelease.yml` | On demand: builds the branch as `{next patch}-prerelease.{run}`, packs it and pushes it to nightly.jumoo.uk, plus any npm packages to npmjs.org under `next-{major}`. `publish: false` is a dry run. |
+| `prerelease.yml` | On demand: builds the branch as `{next patch}-prerelease.{run}`, packs it and pushes it to nightly.jumoo.uk, plus any npm packages to npmjs.org under `next-{major}`. `publish: false` is a dry run. On a `v{major}/fix/{name}` branch it makes a fix build instead. |
 
 ## Calling it
 
@@ -122,6 +122,13 @@ The version is the next patch after the newest release tag on the branch (`v1.2.
 | `version_prefix_project` | Take the version from this project's `VersionPrefix` instead of the tags (uSync.Complete). |
 | `npm_folders` | npm packages to publish under `next-{major}`. The caller grants `id-token: write`; npm's trusted publisher names the caller's `prerelease.yml`. |
 | `npm_build_script` | An npm script run in each of those folders before publishing, such as `client:build`. |
+
+### Fix builds
+
+Run it on a branch named `v{major}/fix/{name}` and the build is `{next patch}-fix.{run}`,
+pushed to `https://nightly.jumoo.uk/fixes/index.json`. Nothing on that feed is pruned, and no
+npm packages are published. The version always counts on from the release tags, even with
+`version_prefix_project` set. Callers need no change.
 
 ## Release
 
